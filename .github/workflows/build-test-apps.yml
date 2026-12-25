@@ -1,0 +1,90 @@
+# Đóng gói app để cài thử. Cách chạy:
+#  - push một commit có chữ [build] trong lời nhắn commit (chạy được trên mọi nhánh), hoặc
+#  - push một commit có chữ [update]: KHÔNG build lại, chỉ đẩy code JS mới lên Expo (EAS Update) → app đã cài tự cập nhật
+#    (cần secret EXPO_TOKEN trong Settings → Secrets and variables → Actions)
+#  - tab Actions -> "Build test apps" -> Run workflow (nút này chỉ hiện khi file này đã có trên nhánh main)
+#  - Android: file APK cài thẳng lên máy (ký bằng khoá debug, chỉ để thử nghiệm)
+#  - iOS: file IPA CHƯA KÝ -> dùng Sideloadly + Apple ID (miễn phí) để ký và cài lên iPhone
+# Xong thì tải 2 file ở mục "Artifacts" cuối trang của lần chạy
+#
+# BẢN ỔN ĐỊNH cho người dùng (từ v1.1.0): commit có chữ [release] (trên nhánh main) →
+#  - build APK + IPA với kênh cập nhật "production" (người dùng KHÔNG nhận các bản [update] thử nghiệm)
+#  - tạo Release chính thức "ZYX v<version>" (không phải pre-release, đánh dấu Latest), tag v<version>
+#  - đẩy luôn bản JS đó lên kênh production (app ổn định đã cài sẽ tự cập nhật)
+#
+# BETA app ("ZYX Beta", installs next to the stable app): on the `beta` branch, [build] builds the beta
+#  variant (scripts/ci/beta-variant.js) and only uploads the APK/IPA as workflow artifacts — no GitHub Release;
+#  [update] pushes the JS to the "beta" channel.
+#
+# HOTFIX for stable users: a commit containing [hotfix] (on main) only pushes the new JS to the "production" channel
+#  (no new build, no new Release) — stable installs pick it up after closing and reopening the app.
+#  APK (cả bản thử lẫn bản ổn định) ký bằng khoá riêng của ZYX nếu có secret ANDROID_KEYSTORE_BASE64 (scripts/ci/android-signing.js)
+name: Build test apps
+
+on:
+  workflow_dispatch:
+  push:
+
+# Push bình thường thì 2 job bên dưới bị bỏ qua (không tốn gì), chỉ build khi lời nhắn commit có [build]
+
+jobs:
+  android:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build]') || contains(github.event.head_commit.message, '[release]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: 17
+      - run: npm ci
+      - name: Kênh cập nhật
+        if: contains(github.event.head_commit.message, '[release]') || startsWith(github.ref_name, 'release-')
+        run: node scripts/ci/set-channel.js production
+      - name: ZYX Beta variant
+        if: github.ref_name == 'beta'
+        run: node scripts/ci/beta-variant.js
+      - name: ZYX Lab variant
+        if: github.ref_name == 'lab'
+        run: node scripts/ci/lab-variant.js
+      - name: Build number
+        run: node scripts/ci/build-number.js
+      - run: npx expo prebuild --platform android --no-install
+      - name: Ký bằng khoá riêng của ZYX
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: node scripts/ci/android-signing.js
+      # Two APKs (arm64 + 32-bit) from one build, and R8 keep rules (see the script)
+      - run: node scripts/ci/android-release-tuning.js
+      - name: Build APK
+        working-directory: android
+        # Sentry: gửi bản đồ mã (source map) lên để báo lỗi chỉ đúng dòng code. Lỗi gửi thì bỏ qua, không làm hỏng bản build
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ALLOW_FAILURE: true
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        # arm64 (almost every phone) + armeabi-v7a (old 32-bit phones), one APK each; no emulator-only x86_64.
+        # R8 back on with keep rules (it used to drop an expo-modules method → "Cannot find native module 'ExpoSQLite'").
+        # useLegacyPackaging: native libraries compressed inside the APK → much smaller download (unpacked at install).
+        run: ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a,armeabi-v7a -Pandroid.enableMinifyInReleaseBuilds=true -Pexpo.useLegacyPackaging=true --no-daemon
+      - run: |
+          ls -la android/app/build/outputs/apk/release/
+          mv android/app/build/outputs/apk/release/app-arm64-v8a-release.apk Vybe.apk
+          mv android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk Vybe-32bit.apk
+          # the Baseline Profile (plugins/withBaselineProfile.js) must really be inside the APK
+          SIZE=$(unzip -l Vybe.apk | awk '/dexopt\/baseline.prof$/ {print $1}')
+          if [ -n "$SIZE" ]; then echo "::notice title=Baseline Profile::$SIZE bytes in the APK"; else echo "::warning title=Baseline Profile::missing from the APK"; fi
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Vybe-android
+          path: |
+            Vybe.apk
+            Vybe-32bit.apk
+
